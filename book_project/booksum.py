@@ -20,7 +20,7 @@ st.markdown("""
 #MainMenu {visibility: hidden;} 
 footer {visibility: hidden;}
 html, body, [class*="st-emotion-cache"] {
-    font-size: 1.2rem;
+    font-size: 1.2rem;
 }
 /* 입력/업로드 위젯의 최대 폭을 설정하여 가로 길이 줄이기 */
 .stFileUploader, .stTextInput {
@@ -58,6 +58,7 @@ section[data-testid="stSidebar"] + div > div > div:nth-child(4) div[data-testid=
 NAVER_CLIENT_ID = None
 NAVER_CLIENT_SECRET = None
 try:
+    # Streamlit Secrets에서 API 키 로드
     NAVER_CLIENT_ID = st.secrets["naver_client_id"]
     NAVER_CLIENT_SECRET = st.secrets["naver_client_secret"]
 except KeyError:
@@ -80,6 +81,8 @@ if 'book_title_input_key' not in st.session_state:
     st.session_state.book_title_input_key = ""
 if 'active_tab' not in st.session_state:
     st.session_state.active_tab = "list" 
+if 'ocr_auto_search_flag' not in st.session_state:
+    st.session_state.ocr_auto_search_flag = False
 
 # ==========================================================
 # 2. 핵심 함수 정의
@@ -95,15 +98,19 @@ def ocr_image(image_file_bytes):
         image = Image.open(io.BytesIO(image_file_bytes)).convert('RGB')
         img_array = np.array(image)
         
+        # detail=0: 추출된 텍스트만 리스트로 반환
         result = reader.readtext(img_array, detail=0) 
         return " ".join(result) 
     except Exception as e:
         return ""
 
 def get_best_matches(query, book_list):
+    # HTML 태그 제거
     titles = [re.sub('<[^>]*>', '', book['title']) for book in book_list]
+    # 쿼리 길이에 따라 매칭 임계값 조정
     cutoff_val = 0.6 if len(query) > 10 else 0.5 
     
+    # 가장 유사한 제목 5개 찾기
     matches = difflib.get_close_matches(query, titles, n=5, cutoff=cutoff_val)
     
     matched_books = []
@@ -115,6 +122,7 @@ def get_best_matches(query, book_list):
                 break
     return matched_books
 
+@st.cache_data(show_spinner="네이버 책 정보 검색 중...")
 def get_book_data_from_naver_api(query, ocr_text): 
     
     if not query.strip() or not NAVER_CLIENT_ID: 
@@ -126,6 +134,7 @@ def get_book_data_from_naver_api(query, ocr_text):
         "X-Naver-Client-Id": NAVER_CLIENT_ID,
         "X-Naver-Client-Secret": NAVER_CLIENT_SECRET
     }
+    # 최대 10개 검색, 유사도순 정렬
     request_url = f"{NAVER_API_URL}?query={encoded_query}&display=10&sort=sim"
     
     try:
@@ -141,9 +150,11 @@ def get_book_data_from_naver_api(query, ocr_text):
         if 'items' in data and data['items']:
             results = data['items']
             
+            # OCR 텍스트가 5자 이상일 경우 OCR 텍스트로 유사도 매칭 시도
             match_query = ocr_text if len(ocr_text) > 5 else query
             matches = get_best_matches(match_query, results)
             
+            # 유사도 매칭에 실패하면 원본 검색 결과 전체 사용
             if not matches and results: 
                 matches = results 
                 
@@ -157,10 +168,14 @@ def get_book_data_from_naver_api(query, ocr_text):
         return None
 
 def preprocess_for_summary(text):
+    # 1. HTML 태그 제거
     text = re.sub('<[^>]*>', '', text)
+    # 2. 줄임표(..)를 마침표와 공백(. )으로 통일
     text = re.sub(r'\s*\.{2,}\s*', '. ', text)
+    # 3. 다중 공백 제거 및 양쪽 공백 제거
     text = re.sub(r'\s+', ' ', text).strip()
     
+    # 광고/홍보성 키워드 리스트
     promo_keywords = [
         "베스트셀러", "재출간", "수상", "판매", "출간", "서점대상", "아마존",
         "특별부록", "단편 외전", "올타임 스테디셀러", "표지", "강렬하고 새로운",
@@ -170,6 +185,7 @@ def preprocess_for_summary(text):
         "서평", "리뷰", "작가", "전 세계", "찬사", "감동적인", "소개", "기념"
     ]
     
+    # 마침표, 물음표, 느낌표, 줄 바꿈을 기준으로 문장 분리
     sentences = re.split(r'([.!?\n])\s*', text) 
     
     filtered_sentences = []
@@ -179,6 +195,7 @@ def preprocess_for_summary(text):
             if current_sentence:
                 current_sentence_strip = current_sentence.strip()
                 
+                # 문장이 20자보다 길고 (너무 짧은 문장 필터링), 광고 키워드를 포함하지 않으면 추가
                 if len(current_sentence_strip) > 20 and not any(keyword in current_sentence_strip for keyword in promo_keywords):
                     filtered_sentences.append(current_sentence_strip)
                 current_sentence = ""
@@ -186,6 +203,7 @@ def preprocess_for_summary(text):
         else:
             current_sentence += item
 
+    # 필터링된 문장들을 다시 공백으로 연결하여 반환
     return " ".join(filtered_sentences).strip()
 
 # ==========================================================
@@ -216,7 +234,10 @@ if st.session_state.search_results is None or len(st.session_state.search_result
             uploaded_file_main = st.file_uploader("책 표지 이미지 업로드", type=['png', 'jpg', 'jpeg'], key="main_uploader", label_visibility="collapsed")
             
             ocr_text_from_main = ""
+            
+            # --- [ OCR 실행 및 자동 검색 로직 ] ---
             if uploaded_file_main is not None:
+                # 파일이 업로드되었을 때 OCR 실행 및 텍스트 추출
                 uploaded_file_main.seek(0)
                 uploaded_file_bytes = uploaded_file_main.read()
                 
@@ -225,9 +246,21 @@ if st.session_state.search_results is None or len(st.session_state.search_result
                 
                 if ocr_text_from_main:
                     st.success(f"✅ OCR 추출 완료! (추출 제목: {ocr_text_from_main[:20]}...)")
+                    
+                    # *** 여기서 OCR 텍스트 기반으로 자동 검색 실행 ***
+                    if not st.session_state.search_results:
+                        st.toast("OCR 텍스트로 자동 검색을 시작합니다.", icon='🔍')
+                        # 검색 실행 및 상태 저장
+                        st.session_state.search_results = get_book_data_from_naver_api(ocr_text_from_main, ocr_text_from_main) 
+                        st.session_state.last_title_input = ocr_text_from_main
+                        st.session_state.selected_book_index = 0
+                        st.session_state.active_tab = "list" 
+                        st.rerun() # 검색 결과 표시를 위해 화면 새로 고침
                 else:
                     st.warning("OCR에서 텍스트를 추출하지 못했습니다.")
+            # --- [ OCR 실행 및 자동 검색 로직 끝 ] ---
             
+            # 텍스트 입력 필드는 OCR 결과 또는 마지막 입력값으로 채워짐
             book_title_input = st.text_input(
                 "검색할 책 제목을 입력하세요.", 
                 value=ocr_text_from_main if ocr_text_from_main else st.session_state.last_title_input,
@@ -238,6 +271,7 @@ if st.session_state.search_results is None or len(st.session_state.search_result
             
             if st.button("🚀 책 정보 검색 시작", use_container_width=True, type="primary", key="main_search_btn"):
                 if book_title_input:
+                    # 버튼 클릭 시 검색 실행
                     st.session_state.search_results = get_book_data_from_naver_api(book_title_input, ocr_text_from_main) 
                     st.session_state.last_title_input = book_title_input
                     st.session_state.selected_book_index = 0
@@ -255,6 +289,7 @@ elif st.session_state.search_results and len(st.session_state.search_results) > 
     detail_tab_title = "책 정보 보기"
     list_tab_title = "📊 검색 결과 목록"
     
+    # 현재 활성화된 탭에 따라 탭 순서를 동적으로 변경
     if st.session_state.active_tab == "detail":
         tab_titles = [detail_tab_title, list_tab_title]
         tab_detail, tab_list = st.tabs(tab_titles)
@@ -334,7 +369,15 @@ elif st.session_state.search_results and len(st.session_state.search_results) > 
                 st.markdown(f"<p style='text-align: center; margin-bottom: 2px;'><b>출판사:</b> {selected_book_data.get('publisher', '정보 없음')}</p>", unsafe_allow_html=True)
                 st.markdown(f"<p style='text-align: center; margin-bottom: 2px;'><b>출간일:</b> {selected_book_data.get('pubdate', '정보 없음')}</p>", unsafe_allow_html=True)
                 st.markdown(f"<p style='text-align: center; margin-bottom: 2px;'><b>ISBN:</b> {selected_book_data.get('isbn', '정보 없음')}</p>", unsafe_allow_html=True)
-                st.markdown(f"<p style='text-align: center; margin-bottom: 20px;'>[네이버 책 바로가기]({selected_book_data.get('link')})</p>", unsafe_allow_html=True)
+                
+                # *** 클릭 가능한 네이버 책 바로가기 링크 ***
+                st.markdown(f"""
+                    <p style='text-align: center; margin-bottom: 20px;'>
+                        <a href="{selected_book_data.get('link')}" target="_blank">
+                            [네이버 책 바로가기]
+                        </a>
+                    </p>
+                    """, unsafe_allow_html=True)
             
             st.markdown("---") 
             
